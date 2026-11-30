@@ -1,25 +1,42 @@
+# Every dependency is pinned to the version resolved in m3c-yap-hisat:2.5, the
+# image the snm3C pipeline is validated against. Before these pins, only python
+# and htslib were constrained, so a rebuild silently moved the rest: picard went
+# 3.1.1 -> 3.5.0 and started throwing a NullPointerException on hisat-3n BAMs,
+# which carry no @RG read group. Pin anything added here, and bump a pin only as
+# a deliberate change with a pipeline test behind it.
+#
+# Versions are pinned without build strings, so the solver may still pick a
+# different build of the same version on another platform. Transitive
+# dependencies are not pinned either; a full lock would need conda-lock or an
+# explicit spec file.
+#
+# To refresh after an intentional bump:
+#   docker run --rm <image> bash -lc "micromamba list; pip show papermill allcools"
 name: base
 channels:
   - conda-forge
   - bioconda
   - defaults
 dependencies:
- - python=3.9
- - pip
- - jupyter
- - snakemake
- - pytables
- - seaborn
- - yaml
- - cutadapt
- - samtools
- - picard
- - bedtools
- - htslib=1.15
- - pysam
- - pybedtools
- - pyBigWig
+ - python=3.9.15
+ - pip=25.2
+ - jupyter=1.1.1
+ - snakemake=7.32.4
+ - pytables=3.8.0
+ - seaborn=0.13.2
+ - yaml=0.2.5
+ - cutadapt=5.2
+ - samtools=1.15.1
+ - picard=3.1.1
+ - bedtools=2.31.1
+ - htslib=1.15.1
+ - pysam=0.21.0
+ - pybedtools=0.10.0
+ - pyBigWig=0.3.22
  - pip:
-    - papermill
-    - allcools
-    - git+https://github.com/DingWB/cemba_data@1.8.0
+    - papermill==2.6.0
+    - allcools==1.1.1
+    # Installed from the GitHub tag rather than PyPI: PyPI stops at 1.6.9, and
+    # snm3c_summary's mc_format='cz' support (needed to build MappingSummary
+    # from cz counts instead of allc) first ships in 1.8.3.
+    - git+https://github.com/DingWB/cemba_data@1.8.3
