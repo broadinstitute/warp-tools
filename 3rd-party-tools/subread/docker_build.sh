@@ -2,13 +2,12 @@
 set -e
 
 # Update version when changes to Dockerfile are made
-DOCKER_IMAGE_VERSION=1.0.0
+DOCKER_IMAGE_VERSION=1.0.1
 TIMESTAMP=$(date +"%s")
 DIR=$(cd "$(dirname "$0")" && pwd)
 
 # Registries and tags
 GCR_URL="us.gcr.io/broad-gotc-prod/subread"
-#QUAY_URL="quay.io/broadinstitute/gotc-prod-subread" # Update and uncomment push block below after setting up quay repo
 
 # STAR version
 SUBREAD_VERSION="2.0.1"
@@ -60,11 +59,6 @@ function main(){
         --build-arg SUBREAD_VERSION="$SUBREAD_VERSION" "$DIR"
     docker push "$GCR_URL:$IMAGE_TAG"
 
-#    echo "tagging and pushing Quay Image"
-#    docker tag "$GCR_URL:$IMAGE_TAG" "$QUAY_URL:$IMAGE_TAG"
-#    docker push "$QUAY_URL:$IMAGE_TAG"
-
-    echo -e "$GCR_URL:$IMAGE_TAG" >> "$DIR/docker_versions.tsv"
     echo "done"
 }
 
