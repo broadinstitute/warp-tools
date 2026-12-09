@@ -2,12 +2,12 @@
 set -e
 
 # Update version when changes to Dockerfile are made
-DOCKER_IMAGE_VERSION=2.1.0
+DOCKER_IMAGE_VERSION=2.6.0
 TIMESTAMP=$(date +"%s")
 DIR=$(cd $(dirname $0) && pwd)
 
 # Registries and tags
-GCR_URL="us.gcr.io/broad-gotc-prod/hisat3n"
+GCR_URL="us.gcr.io/broad-gotc-prod/m3c-yap-hisat"
 
 # Hisat3n version
 HISAT_VERSION="2.2.1"
