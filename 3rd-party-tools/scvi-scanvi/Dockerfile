@@ -23,6 +23,7 @@ RUN set -eux; \
 
 COPY multiome_label_transfer.py label_transfer_from_preprocessed.py preprocess_query.py \
      scp_output.py scanvi_sample.py validate_inputs.py make_reference_only_model.py model_archive.py \
+     probability_export.py \
      test_seed_reproducibility.py test_scp_and_query_mapping.py .
 
 # Set tini as the entrypoint

@@ -1,7 +1,9 @@
 """Check every query input before any sample is processed, and report every problem at once.
 
   python3 validate_inputs.py --input-ids a b --gex a.h5ad b.h5ad [--atac a_atac.h5ad b_atac.h5ad] \
-      --outputs a_annotated.h5ad b_annotated.h5ad ...
+      --outputs a_annotated.h5ad b_annotated.h5ad ... [--probability-cohort cohort.tsv]
+
+With --probability-cohort, also checks the cohort against the inputs (probability_export.py).
 """
 import argparse
 import os
@@ -29,6 +31,7 @@ def main():
     p.add_argument("--gex", nargs="+", required=True)
     p.add_argument("--atac", nargs="*", default=[])
     p.add_argument("--outputs", nargs="*", default=[], help="Every output file name of the run.")
+    p.add_argument("--probability-cohort", default=None, help="Cohort TSV of a probability export.")
     a = p.parse_args()
 
     errors = []
@@ -51,6 +54,10 @@ def main():
         for path, kind in files:
             if path:
                 errors += [f"{input_id}: {problem}" for problem in file_problems(path, kind)]
+    # The cohort is matched against the files' cells, so only once the files themselves are fine.
+    if a.probability_cohort and not errors:
+        from probability_export import cohort_problems
+        errors += cohort_problems(a.probability_cohort, a.input_ids, a.gex, a.atac)
 
     if errors:
         print("ERROR: input check failed; no sample was processed:", file=sys.stderr)

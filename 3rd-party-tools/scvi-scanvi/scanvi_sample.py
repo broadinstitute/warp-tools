@@ -7,7 +7,11 @@ label_transfer_from_preprocessed.label_transfer(), written to the paths given.
   python3 scanvi_sample.py --input-id ID --gex g.h5ad --gex-out g_annotated.h5ad \
       [--atac a.h5ad --atac-out a_annotated.h5ad] [--genome hg38] \
       (--scanvi-model m.tar.gz | --ref preprocessed_ref.h5ad [--model-out m.tar.gz]) [--max-epochs N] \
-      [--query-max-epochs N] [--batch-size N] [--seed N] [--output-max-probability]
+      [--query-max-epochs N] [--batch-size N] [--seed N] [--output-max-probability] \
+      [--probability-cohort cohort.tsv --probabilities-out s.parquet]
+
+With a cohort (probability_export.py), the full probabilities of this sample's cohort cells are
+written to --probabilities-out; the WDL combines the samples' files into one.
 """
 import argparse
 import os
@@ -16,6 +20,7 @@ import scanpy as sc
 
 from label_transfer_from_preprocessed import add_label_transfer_args, label_transfer
 from preprocess_query import preprocess_query
+from probability_export import sample_cohort
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -23,7 +28,14 @@ if __name__ == "__main__":
     p.add_argument("--atac", default=None, help="The sample's ATAC cell-by-bin h5ad (multiome mode).")
     p.add_argument("--genome", default="hg38", help="Genome for the ATAC gene-activity conversion.")
     add_label_transfer_args(p)
+    p.add_argument("--probability-cohort", default=None,
+                   help="TSV of cells (input_id, modality, cell_id) whose full probabilities to write.")
+    p.add_argument("--probabilities-out", default=None,
+                   help="Parquet file for this sample's cohort cells' probabilities (with --probability-cohort).")
     a = p.parse_args()
+    if bool(a.probability_cohort) != bool(a.probabilities_out):
+        p.error("--probability-cohort and --probabilities-out go together")
+    export_cells = sample_cohort(a.probability_cohort, a.input_id, a.atac) if a.probability_cohort else None
 
     print(f"=== {a.input_id}: preprocessing ===", flush=True)
     gex, atac_activity = preprocess_query(a.gex, a.atac, a.genome)
@@ -35,4 +47,5 @@ if __name__ == "__main__":
                    query_max_epochs=a.query_max_epochs, batch_size=a.batch_size,
                    output_max_probability=a.output_max_probability, seed=a.seed,
                    input_file=os.path.basename(a.gex),
-                   atac_input_file=os.path.basename(a.atac) if a.atac else None)
+                   atac_input_file=os.path.basename(a.atac) if a.atac else None,
+                   export_cells=export_cells, probabilities_out=a.probabilities_out)

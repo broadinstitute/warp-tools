@@ -3,12 +3,16 @@
 Builds a small synthetic reference with two label levels and an Optimus-like sample on CPU, trains
 a reference-only model archive the way warp-scanvi-training does (make_reference_only_model.py),
 labels the sample with scanvi_sample.py, and checks the outputs. Then the same with a model whose
-genes are Ensembl IDs, matched through the sample's ensembl_ids column. Then checks that
-validate_inputs.py rejects a missing file, a duplicate id and two inputs with the same file name.
+genes are Ensembl IDs, matched through the sample's ensembl_ids column. Each run also exports the
+full probabilities of a few cells (probability_export.py), as does a run that trains; the
+combined file is checked against the h5ads' calls and maxima. Then checks that validate_inputs.py
+rejects a missing file, a duplicate id, two inputs with the same file name and a bad cohort.
 CI runs it inside the built image before pushing.
 
     python3 test_scp_and_query_mapping.py
 """
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -18,9 +22,11 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 from scanpy.neighbors._common import _ind_dist_shortcut
+import pyarrow.parquet as pq
 import scipy.sparse as sp
 
 from make_reference_only_model import restore_raw_counts, train_reference_only_model
+from probability_export import cohort_problems, sample_cohort
 from scp_output import make_scp_ready
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,13 +58,20 @@ with tempfile.TemporaryDirectory() as tmp:
                                out_tar="ref_only.tar.gz", reference="synthetic_reference-0123abcd")
 
     _, X = synthetic_counts(300)
+    X.data[X.indptr[299]:] = 0   # BC299, the last row, has no counts: preprocessing removes it
+    X.eliminate_zeros()
     ensembl = [f"ENSMUSG{j:011d}" for j in range(len(genes))]
     ad.AnnData(X, var=pd.DataFrame({"ensembl_ids": ensembl}, index=genes), obs=pd.DataFrame(
         {"star_IsCell": True}, index=[f"BC{i}" for i in range(300)])).write_h5ad("sample.h5ad")
+    # Cells whose full probabilities to export, from the three runs below (s1, s2, s3).
+    pd.DataFrame([("s1", "gex", c) for c in ("BC0", "BC7", "BC42", "BC299")]
+                 + [("s2", "gex", "BC1"), ("s2", "gex", "BC2"), ("s3", "gex", "BC5")],
+                 columns=["input_id", "modality", "cell_id"]).to_csv("cohort.tsv", sep="\t", index=False)
     subprocess.run([sys.executable, os.path.join(HERE, "scanvi_sample.py"), "--input-id", "s1",
                     "--gex", os.path.abspath("sample.h5ad"), "--gex-out", "sample_annotated.h5ad",
                     "--scanvi-model", "ref_only.tar.gz", "--query-max-epochs", "2", "--seed", "0",
-                    "--output-max-probability"], check=True)
+                    "--output-max-probability", "--probability-cohort", "cohort.tsv",
+                    "--probabilities-out", "s1.parquet"], check=True)
 
     gex = ad.read_h5ad("sample_annotated.h5ad")
     x = gex.X[:50].toarray()
@@ -90,12 +103,64 @@ with tempfile.TemporaryDirectory() as tmp:
     os.makedirs("ensembl", exist_ok=True)
     run = subprocess.run([sys.executable, os.path.join(HERE, "scanvi_sample.py"), "--input-id", "s2",
                           "--gex", os.path.abspath("sample.h5ad"), "--gex-out", "ensembl/sample_annotated.h5ad",
-                          "--scanvi-model", "ref_ensembl.tar.gz", "--query-max-epochs", "2", "--seed", "0"],
+                          "--scanvi-model", "ref_ensembl.tar.gz", "--query-max-epochs", "2", "--seed", "0",
+                          "--probability-cohort", "cohort.tsv", "--probabilities-out", "s2.parquet"],
                          check=True, capture_output=True, text=True)
     check("500 of the model's 500 genes" in run.stdout, "an Ensembl-ID model finds every gene of the sample")
     mapped = ad.read_h5ad("ensembl/sample_annotated.h5ad")
     check(list(mapped.var_names[:2]) == ["g0", "g1"], "the annotated output keeps the sample's gene names")
     check(set(mapped.obs["subclass"].astype(str)) <= {"type0", "type1", "type2"}, "the Ensembl-ID model labels the sample")
+
+    # A run that trains on the reference plus the sample (the form PreprocessReference writes).
+    trained_ref = ref.copy()
+    trained_ref.obs["batch"] = trained_ref.obs["donor_id"]
+    trained_ref.uns.update(scanvi_levels=["subclass"], scanvi_reference="synthetic_reference-0123abcd")
+    trained_ref.write_h5ad("preprocessed_ref.h5ad")
+    os.makedirs("trained", exist_ok=True)
+    subprocess.run([sys.executable, os.path.join(HERE, "scanvi_sample.py"), "--input-id", "s3",
+                    "--gex", os.path.abspath("sample.h5ad"), "--gex-out", "trained/sample_annotated.h5ad",
+                    "--ref", "preprocessed_ref.h5ad", "--max-epochs", "2", "--seed", "0",
+                    "--probability-cohort", "cohort.tsv", "--probabilities-out", "s3.parquet"], check=True)
+    trained = ad.read_h5ad("trained/sample_annotated.h5ad")
+
+    # The full probabilities: combined, then checked against each run's h5ad.
+    combine = [sys.executable, os.path.join(HERE, "probability_export.py"), "combine", "--cohort", "cohort.tsv",
+               "--out", "annotation_probabilities.parquet", "s1.parquet", "s2.parquet", "s3.parquet"]
+    subprocess.run(combine, check=True)
+    table = pq.read_table("annotation_probabilities.parquet")
+    records = {r["scanvi_input_id"]: r for r in json.loads(table.schema.metadata[b"scanvi_probabilities"])["samples"]}
+    rows = table.to_pylist()
+    check(sorted((r["input_id"], r["cell_id"], r["level"]) for r in rows)
+          == sorted([("s1", c, lv) for c in ("BC0", "BC7", "BC42") for lv in ("class", "subclass")]
+                    + [("s2", "BC1", "subclass"), ("s2", "BC2", "subclass"), ("s3", "BC5", "subclass")]),
+          "the export has one row per scored cohort cell and level, and none for a removed cell")
+    check(str(table.schema.field("probabilities").type.value_type.field("probability").type) == "float"
+          and all(abs(sum(p["probability"] for p in r["probabilities"]) - 1) < 1e-5 for r in rows),
+          "each row is a float32 probability vector summing to 1")
+    vocabulary = {"class": {"class0", "class1"}, "subclass": {"type0", "type1", "type2"}}
+    check(all({p["label_id"] for p in r["probabilities"]} == vocabulary[r["level"]] for r in rows),
+          "each row lists every label its level's model scores")
+    h5ads = {"s1": gex, "s2": mapped, "s3": trained}
+    winners = [(r, max(r["probabilities"], key=lambda p: p["probability"])) for r in rows]
+    check(all(h5ads[r["input_id"]].obs.loc[r["cell_id"], r["level"]] == w["label_id"] for r, w in winners),
+          "each vector's top label is the h5ad's call (with and without max probabilities, and when training)")
+    check(all(gex.obs.loc[r["cell_id"], f"{r['level']}_max_probability"] == w["probability"]
+              for r, w in winners if r["input_id"] == "s1"), "each vector's maximum is the h5ad's max probability")
+    with open("ref_only.tar.gz", "rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    check(records["s1"]["unscored"] == [["gex", "BC299"]] and records["s1"]["requested"] == 4,
+          "the metadata lists the cohort cell preprocessing removed")
+    check(records["s1"]["scanvi_model_sha256"] == digest and records["s3"]["scanvi_model_sha256"] is None,
+          "the metadata records the supplied model archive's sha256")
+    check(records["s1"]["scanvi_modes"] == {"class": "scArches", "subclass": "scArches"}
+          and records["s3"]["scanvi_modes"] == {"subclass": "reference_plus_query"},
+          "the metadata records how each level's model was fitted")
+    pd.DataFrame([("s1", "gex", "BC3")], columns=["input_id", "modality", "cell_id"]).to_csv(
+        "bigger_cohort.tsv", sep="\t", index=False)
+    with open("bigger_cohort.tsv", "a") as f:
+        f.write(open("cohort.tsv").read().split("\n", 1)[1])
+    result = subprocess.run([*combine[:4], "bigger_cohort.tsv", *combine[5:]], capture_output=True, text=True)
+    check(result.returncode == 1 and "missing" in result.stderr, "combining fails when a cohort cell has no rows")
 
     result = subprocess.run([sys.executable, os.path.join(HERE, "validate_inputs.py"),
                              "--input-ids", "a", "a", "--gex", "sample.h5ad", "missing.h5ad",
@@ -104,6 +169,22 @@ with tempfile.TemporaryDirectory() as tmp:
     check(result.returncode == 1 and "missing.h5ad" in result.stderr and "unique" in result.stderr
           and "distinct names" in result.stderr,
           "validate_inputs.py reports a missing file, a duplicate id and a duplicate file name")
+    pd.DataFrame([("a", "gex", "BC0"), ("a", "gex", "BC0"), ("a", "gex", "nope"), ("a", "atac", "BC1")],
+                 columns=["input_id", "modality", "cell_id"]).to_csv("bad_cohort.tsv", sep="\t", index=False)
+    result = subprocess.run([sys.executable, os.path.join(HERE, "validate_inputs.py"), "--input-ids", "a",
+                             "--gex", "sample.h5ad", "--outputs", "sample_annotated.h5ad",
+                             "--probability-cohort", "bad_cohort.tsv"], capture_output=True, text=True)
+    check(result.returncode == 1 and "repeats 1 row" in result.stderr and "['nope']" in result.stderr
+          and "with an ATAC file" in result.stderr,
+          "validate_inputs.py reports a repeated cohort row, an unknown cell and ATAC cells of a GEX-only sample")
+    # preprocess_query() renames ATAC cells to their obs['gex_barcodes']; the cohort names them as input.
+    ad.AnnData(sp.csr_matrix((2, 1), dtype=np.float32),
+               obs=pd.DataFrame({"gex_barcodes": ["BC0", "BC1"]}, index=["AT0", "AT1"])).write_h5ad("atac.h5ad")
+    pd.DataFrame([("a", "atac", "AT1"), ("a", "gex", "BC0")], columns=["input_id", "modality", "cell_id"]).to_csv(
+        "multiome_cohort.tsv", sep="\t", index=False)
+    check(cohort_problems("multiome_cohort.tsv", ["a"], ["sample.h5ad"], ["atac.h5ad"]) == []
+          and list(sample_cohort("multiome_cohort.tsv", "a", "atac.h5ad")["obs_name"]) == ["BC1", "BC0"],
+          "a multiome cohort's ATAC cells are found by input name and labelled through their GEX barcode")
     check(_ind_dist_shortcut(sp.csr_array(np.ones((4, 3), dtype=np.float32))) is not None,
           "scanpy neighbors accepts pynndescent csr_array graphs (n_obs >= 8192)")
     # Exercise the real n_obs >= 8,192 pynndescent -> fuzzy_simplicial_set -> UMAP path end to end:
