@@ -31,7 +31,8 @@ docker inspect us.gcr.io/broad-gotc-prod/scvi-scanvi@sha256:<digest>
 | Script | Language | Purpose |
 | --- | --- | --- |
 | `scanvi_sample.py` | Python | **WARP entry point.** Labels one sample end to end: `preprocess_query.py`, then `label_transfer()`. The scANVI WDL runs it once per sample, each in its own process. |
-| `validate_inputs.py` | Python | Checks every sample's input files and ids, and that no two outputs share a name, before any sample runs, reporting every problem at once. |
+| `validate_inputs.py` | Python | Checks every sample's input files and ids, and that no two outputs share a name, before any sample runs, reporting every problem at once. With `--probability-cohort`, also checks a probability export's cohort against the inputs. |
+| `probability_export.py` | Python | The opt-in export of full SCANVI probabilities, for every cell or a cohort's cells (see [Outputs](#outputs)); its `combine` command joins the samples' files into one, after checking each. |
 | `preprocess_query.py` | Python | `preprocess_query(gex_path, atac_path, genome)`: one sample's GEX filtering and, in multiome mode, the ATAC gene-activity conversion (formerly the WDL's inline PreprocessFilter task). |
 | `label_transfer_from_preprocessed.py` | Python | `label_transfer()`: for each label level, obtain the model (train, load, or map the sample onto a reference-only model) and transfer labels; then write outputs. Also a CLI over preprocessed files. `--seed N` makes training reproducible. |
 | `model_archive.py` | Python | The model archive (below): `write_archive()`, `read_archive()`, and `reference_id()`, which names a reference by its `uns['title']` (or file name) plus the first 8 hex digits of the file's sha256. warp-scanvi-training keeps a copy. |
@@ -39,7 +40,7 @@ docker inspect us.gcr.io/broad-gotc-prod/scvi-scanvi@sha256:<digest>
 | `multiome_label_transfer.py` | Python | SCVI/SCANVI training on a reference plus one sample (below), imported by `label_transfer_from_preprocessed.py`. No CLI. |
 | `make_reference_only_model.py` | Python | Trains scVI and a SCANVI per label level on a reference alone, the way warp-scanvi-training does, into a model archive. Builds the WARP query-mapping test fixture. |
 | `test_seed_reproducibility.py` | Python | CI check: two `--seed 42` training runs on synthetic data must give identical labels and embedding. |
-| `test_scp_and_query_mapping.py` | Python | CI check: SCP-ready outputs, run provenance and query mapping onto a two-level reference-only model, on synthetic data; and that `validate_inputs.py` rejects bad inputs. |
+| `test_scp_and_query_mapping.py` | Python | CI check: SCP-ready outputs, run provenance and query mapping onto a two-level reference-only model, on synthetic data; the probability export against the h5ads' calls and maxima; and that `validate_inputs.py` rejects bad inputs and cohorts. |
 
 Key importable functions in `multiome_label_transfer.py`:
 
@@ -75,6 +76,8 @@ Models are saved without data. Level names are limited to letters, digits, `_`, 
 | `--ref` | one of these two | A reference preprocessed by the WDL's PreprocessReference task (counts in `.X`, one string column per label level listed in `uns['scanvi_levels']`, batch in `obs['batch']`), to train on. |
 | `--model-out` | no | When training, also write the trained models as a model archive. |
 | `--max-epochs`, `--query-max-epochs`, `--batch-size`, `--seed`, `--output-max-probability` | no | Training epochs (default 500), query-mapping epochs (default 100), minibatch size (default 128), random seed, and a `<level>_max_probability` column per level. |
+| `--probabilities-out` | no | Parquet file to write the full probabilities of every cell preprocessing kept to. |
+| `--probability-cohort` | no, with `--probabilities-out` | A cohort TSV (`input_id`, `modality` = `gex` or `atac`, `cell_id` = the input h5ad's `obs_names` value): write only these cells. |
 
 ## Outputs
 
@@ -85,6 +88,9 @@ Models are saved without data. Level names are limited to letters, digits, `_`, 
 | `--gex-out` | AnnData | The sample's GEX cells with their labels at each level, in SCP form (below). |
 | `--atac-out` | AnnData | The sample's ATAC gene-activity cells, same form (multiome mode only). |
 | `--model-out` | tar.gz | Training only: the model archive (scVI plus a SCANVI per level, no bundled data), reusable as `--scanvi-model`. |
+| `--probabilities-out` | Parquet | One row per (`input_id`, `modality`, `cell_id`, `level`) for each cell preprocessing kept (or each such cohort cell), with `probabilities`, a list of (`label_id`, `probability`) pairs over every label that level's model scores (float32, not truncated): cells x labels values per level. The metadata key `scanvi_probabilities` (JSON) records the cohort (null for every cell), the provenance, how each level's model was fitted and the cohort cells preprocessing removed. `probability_export.py combine` joins the samples' files. |
+
+Levels are separate models, so the probability vectors of two levels are not a joint distribution, and a maximum probability is the model's score, not a calibrated chance that the label is right.
 
 SCP form (`make_scp_ready`): counts in `.raw` (float32); `.X` is log2(CPM + 1) (float32; units are bits; Allen's convention, `uns['log1p']['base'] = 2`); per level, the labels in `obs['<level>']`, the 30-dimensional scVI latent in `obsm['X_scVI_<level>']` and a 2-column UMAP fitted on it, for the sample's own cells, in `obsm['X_umap_<level>']`; `obsm['X_umap']` is a copy of the first level's; no `counts` layer. Every output records its run provenance in `uns`: `scanvi_input_id`, `scanvi_input_file`, `scanvi_model` (the model's name, its reference's id from `reference.txt`), `scanvi_levels` and `scanvi_versions`. No sample metadata is added.
 
