@@ -39,7 +39,7 @@ import torch
 
 from model_archive import read_archive, write_archive
 from multiome_label_transfer import train_scanvi, train_scvi
-from probability_export import level_table, write_sample
+from probability_export import level_tables, write_sample
 from scp_output import make_scp_ready, write_h5ad
 
 QUERY_MAX_EPOCHS = 100   # scvi-tools' scArches tutorial value for training on the query
@@ -137,8 +137,9 @@ def label_transfer(gex, input_id, gex_out, ref=None, atac_activity=None, atac_ou
                    atac_input_file=None, export_cells=None, probabilities_out=None):
     """Label one preprocessed sample (in memory) at every level and write its outputs.
 
-    export_cells (probability_export.sample_cohort()) and probabilities_out go together: the full
-    probabilities of those cells, at every level, are written to probabilities_out."""
+    export_cells (probability_export.sample_cohort() or all_cells()) and probabilities_out go
+    together: the full probabilities of those cells, at every level, are written to
+    probabilities_out."""
     if not scanvi_model_tar and ref is None:
         raise SystemExit("ERROR: give a reference (to train) or a SCANVI model (to predict).")
     if (export_cells is None) != (probabilities_out is None):
@@ -225,11 +226,12 @@ def label_transfer(gex, input_id, gex_out, ref=None, atac_activity=None, atac_ou
                                       "query_max_epochs": query_max_epochs or QUERY_MAX_EPOCHS},
                   "requested": len(export_cells),
                   "unscored": unscored[["modality", "cell_id"]].values.tolist()}
-        write_sample(probabilities_out, [level_table(input_id, level, export_cells, vectors)
-                                         for level, (_, _, _, vectors) in results.items() if vectors is not None],
+        write_sample(probabilities_out, (table for level, (_, _, _, vectors) in results.items()
+                                         if vectors is not None
+                                         for table in level_tables(input_id, level, export_cells, vectors)),
                      record)
         print(f"  Wrote full probabilities of {len(export_cells) - len(unscored)} of {len(export_cells)} "
-              f"cohort cells (the rest were removed by preprocessing) -> {os.path.basename(probabilities_out)}",
+              f"cells (the rest were removed by preprocessing) -> {os.path.basename(probabilities_out)}",
               flush=True)
     print(f"Done: {input_id} ({gex.n_obs} GEX cells) -> {os.path.basename(gex_out)}", flush=True)
 

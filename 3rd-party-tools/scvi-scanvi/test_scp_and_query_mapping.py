@@ -3,10 +3,11 @@
 Builds a small synthetic reference with two label levels and an Optimus-like sample on CPU, trains
 a reference-only model archive the way warp-scanvi-training does (make_reference_only_model.py),
 labels the sample with scanvi_sample.py, and checks the outputs. Then the same with a model whose
-genes are Ensembl IDs, matched through the sample's ensembl_ids column. Each run also exports the
-full probabilities of a few cells (probability_export.py), as does a run that trains; the
-combined file is checked against the h5ads' calls and maxima. Then checks that validate_inputs.py
-rejects a missing file, a duplicate id, two inputs with the same file name and a bad cohort.
+genes are Ensembl IDs, matched through the sample's ensembl_ids column. Each run also exports full
+probabilities (probability_export.py): of a cohort's cells for the first run and a run that
+trains, of every cell for the Ensembl-ID run; the combined files are checked against the h5ads'
+calls and maxima. Then checks that validate_inputs.py rejects a missing file, a duplicate id, two
+inputs with the same file name and a bad cohort.
 CI runs it inside the built image before pushing.
 
     python3 test_scp_and_query_mapping.py
@@ -22,11 +23,12 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 from scanpy.neighbors._common import _ind_dist_shortcut
+import pyarrow as pa
 import pyarrow.parquet as pq
 import scipy.sparse as sp
 
 from make_reference_only_model import restore_raw_counts, train_reference_only_model
-from probability_export import cohort_problems, sample_cohort
+from probability_export import cohort_problems, level_tables, sample_cohort
 from scp_output import make_scp_ready
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -63,9 +65,8 @@ with tempfile.TemporaryDirectory() as tmp:
     ensembl = [f"ENSMUSG{j:011d}" for j in range(len(genes))]
     ad.AnnData(X, var=pd.DataFrame({"ensembl_ids": ensembl}, index=genes), obs=pd.DataFrame(
         {"star_IsCell": True}, index=[f"BC{i}" for i in range(300)])).write_h5ad("sample.h5ad")
-    # Cells whose full probabilities to export, from the three runs below (s1, s2, s3).
-    pd.DataFrame([("s1", "gex", c) for c in ("BC0", "BC7", "BC42", "BC299")]
-                 + [("s2", "gex", "BC1"), ("s2", "gex", "BC2"), ("s3", "gex", "BC5")],
+    # Cells whose full probabilities to export from runs s1 and s3 below; s2 exports every cell.
+    pd.DataFrame([("s1", "gex", c) for c in ("BC0", "BC7", "BC42", "BC299")] + [("s3", "gex", "BC5")],
                  columns=["input_id", "modality", "cell_id"]).to_csv("cohort.tsv", sep="\t", index=False)
     subprocess.run([sys.executable, os.path.join(HERE, "scanvi_sample.py"), "--input-id", "s1",
                     "--gex", os.path.abspath("sample.h5ad"), "--gex-out", "sample_annotated.h5ad",
@@ -104,7 +105,7 @@ with tempfile.TemporaryDirectory() as tmp:
     run = subprocess.run([sys.executable, os.path.join(HERE, "scanvi_sample.py"), "--input-id", "s2",
                           "--gex", os.path.abspath("sample.h5ad"), "--gex-out", "ensembl/sample_annotated.h5ad",
                           "--scanvi-model", "ref_ensembl.tar.gz", "--query-max-epochs", "2", "--seed", "0",
-                          "--probability-cohort", "cohort.tsv", "--probabilities-out", "s2.parquet"],
+                          "--probabilities-out", "s2.parquet"],
                          check=True, capture_output=True, text=True)
     check("500 of the model's 500 genes" in run.stdout, "an Ensembl-ID model finds every gene of the sample")
     mapped = ad.read_h5ad("ensembl/sample_annotated.h5ad")
@@ -125,25 +126,34 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # The full probabilities: combined, then checked against each run's h5ad.
     combine = [sys.executable, os.path.join(HERE, "probability_export.py"), "combine", "--cohort", "cohort.tsv",
-               "--out", "annotation_probabilities.parquet", "s1.parquet", "s2.parquet", "s3.parquet"]
+               "--out", "annotation_probabilities.parquet", "s1.parquet", "s3.parquet"]
     subprocess.run(combine, check=True)
     table = pq.read_table("annotation_probabilities.parquet")
-    records = {r["scanvi_input_id"]: r for r in json.loads(table.schema.metadata[b"scanvi_probabilities"])["samples"]}
+    metadata = json.loads(table.schema.metadata[b"scanvi_probabilities"])
+    records = {r["scanvi_input_id"]: r for r in metadata["samples"]}
     rows = table.to_pylist()
     check(sorted((r["input_id"], r["cell_id"], r["level"]) for r in rows)
           == sorted([("s1", c, lv) for c in ("BC0", "BC7", "BC42") for lv in ("class", "subclass")]
-                    + [("s2", "BC1", "subclass"), ("s2", "BC2", "subclass"), ("s3", "BC5", "subclass")]),
-          "the export has one row per scored cohort cell and level, and none for a removed cell")
+                    + [("s3", "BC5", "subclass")]) and metadata["cohort"] == "cohort.tsv",
+          "the cohort export has one row per scored cohort cell and level, and none for a removed cell")
+    subprocess.run([*combine[:3], "--out", "every_cell.parquet", "s2.parquet"], check=True)
+    every = pq.read_table("every_cell.parquet")
+    metadata = json.loads(every.schema.metadata[b"scanvi_probabilities"])
+    cells = every.column("cell_id").to_pylist()
+    top = [max(v, key=lambda p: p["probability"])["label_id"] for v in every.column("probabilities").to_pylist()]
+    check(sorted(cells) == sorted(mapped.obs_names) and top == list(mapped.obs.loc[cells, "subclass"])
+          and metadata["cohort"] is None and metadata["samples"][0]["unscored"] == [],
+          "without a cohort, every cell preprocessing kept has a row, whose top label is its call")
     check(str(table.schema.field("probabilities").type.value_type.field("probability").type) == "float"
           and all(abs(sum(p["probability"] for p in r["probabilities"]) - 1) < 1e-5 for r in rows),
           "each row is a float32 probability vector summing to 1")
     vocabulary = {"class": {"class0", "class1"}, "subclass": {"type0", "type1", "type2"}}
     check(all({p["label_id"] for p in r["probabilities"]} == vocabulary[r["level"]] for r in rows),
           "each row lists every label its level's model scores")
-    h5ads = {"s1": gex, "s2": mapped, "s3": trained}
+    h5ads = {"s1": gex, "s3": trained}
     winners = [(r, max(r["probabilities"], key=lambda p: p["probability"])) for r in rows]
     check(all(h5ads[r["input_id"]].obs.loc[r["cell_id"], r["level"]] == w["label_id"] for r, w in winners),
-          "each vector's top label is the h5ad's call (with and without max probabilities, and when training)")
+          "each vector's top label is the h5ad's call (supplied model and training)")
     check(all(gex.obs.loc[r["cell_id"], f"{r['level']}_max_probability"] == w["probability"]
               for r, w in winners if r["input_id"] == "s1"), "each vector's maximum is the h5ad's max probability")
     with open("ref_only.tar.gz", "rb") as f:
@@ -161,6 +171,13 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(open("cohort.tsv").read().split("\n", 1)[1])
     result = subprocess.run([*combine[:4], "bigger_cohort.tsv", *combine[5:]], capture_output=True, text=True)
     check(result.returncode == 1 and "missing" in result.stderr, "combining fails when a cohort cell has no rows")
+    vectors = pd.DataFrame(np.eye(5, 3, dtype=np.float32), index=list("abcde"), columns=["x", "y", "z"])
+    tables = list(level_tables("t", "lv", pd.DataFrame({"modality": "gex", "cell_id": list("ABCDE")},
+                                                       index=list("abcde")), vectors, chunk_values=6))
+    chunked = pa.concat_tables(tables).to_pylist()
+    check([t.num_rows for t in tables] == [2, 2, 1] and [r["cell_id"] for r in chunked] == list("ABCDE")
+          and [[p["probability"] for p in r["probabilities"]] for r in chunked] == np.eye(5, 3).tolist(),
+          "level_tables writes a level in bounded tables, in cell order")
 
     result = subprocess.run([sys.executable, os.path.join(HERE, "validate_inputs.py"),
                              "--input-ids", "a", "a", "--gex", "sample.h5ad", "missing.h5ad",

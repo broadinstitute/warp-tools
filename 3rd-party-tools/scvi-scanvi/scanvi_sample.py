@@ -8,10 +8,11 @@ label_transfer_from_preprocessed.label_transfer(), written to the paths given.
       [--atac a.h5ad --atac-out a_annotated.h5ad] [--genome hg38] \
       (--scanvi-model m.tar.gz | --ref preprocessed_ref.h5ad [--model-out m.tar.gz]) [--max-epochs N] \
       [--query-max-epochs N] [--batch-size N] [--seed N] [--output-max-probability] \
-      [--probability-cohort cohort.tsv --probabilities-out s.parquet]
+      [--probabilities-out s.parquet [--probability-cohort cohort.tsv]]
 
-With a cohort (probability_export.py), the full probabilities of this sample's cohort cells are
-written to --probabilities-out; the WDL combines the samples' files into one.
+With --probabilities-out, the full probabilities of every cell preprocessing kept, or of the
+cohort's cells only, are written there (probability_export.py); the WDL combines the samples'
+files into one.
 """
 import argparse
 import os
@@ -20,7 +21,7 @@ import scanpy as sc
 
 from label_transfer_from_preprocessed import add_label_transfer_args, label_transfer
 from preprocess_query import preprocess_query
-from probability_export import sample_cohort
+from probability_export import all_cells, sample_cohort
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -28,17 +29,21 @@ if __name__ == "__main__":
     p.add_argument("--atac", default=None, help="The sample's ATAC cell-by-bin h5ad (multiome mode).")
     p.add_argument("--genome", default="hg38", help="Genome for the ATAC gene-activity conversion.")
     add_label_transfer_args(p)
-    p.add_argument("--probability-cohort", default=None,
-                   help="TSV of cells (input_id, modality, cell_id) whose full probabilities to write.")
     p.add_argument("--probabilities-out", default=None,
-                   help="Parquet file for this sample's cohort cells' probabilities (with --probability-cohort).")
+                   help="Parquet file for the full probabilities of every cell preprocessing kept.")
+    p.add_argument("--probability-cohort", default=None,
+                   help="With --probabilities-out: a TSV of cells (input_id, modality, cell_id) to write "
+                        "instead of every cell.")
     a = p.parse_args()
-    if bool(a.probability_cohort) != bool(a.probabilities_out):
-        p.error("--probability-cohort and --probabilities-out go together")
-    export_cells = sample_cohort(a.probability_cohort, a.input_id, a.atac) if a.probability_cohort else None
+    if a.probability_cohort and not a.probabilities_out:
+        p.error("--probability-cohort needs --probabilities-out")
 
     print(f"=== {a.input_id}: preprocessing ===", flush=True)
     gex, atac_activity = preprocess_query(a.gex, a.atac, a.genome)
+    export_cells = None
+    if a.probabilities_out:
+        export_cells = (sample_cohort(a.probability_cohort, a.input_id, a.atac) if a.probability_cohort
+                        else all_cells(a.input_id, gex, atac_activity, a.atac))
     ref = sc.read_h5ad(a.ref) if a.ref and not a.scanvi_model else None
     print(f"=== {a.input_id}: label transfer ===", flush=True)
     label_transfer(gex, a.input_id, a.gex_out, ref=ref, atac_activity=atac_activity,

@@ -1,25 +1,26 @@
-"""Every SCANVI probability for a chosen cohort of cells, as Parquet.
+"""Every SCANVI probability of a sample's cells, as Parquet.
 
 The annotated h5ads keep each level's call and, optionally, its maximum probability; neither
-shows which other labels the model supported. Given a cohort, label_transfer() also writes the
-full probability vector each level's model gives those cells. The cohort picks which rows are
-written; it does not change the fit, the calls or the h5ads.
+shows which other labels the model supported. label_transfer() can also write the full
+probability vector each level's model gives the sample's cells: every cell that preprocessing
+kept, or only those of a cohort. The export does not change the fit, the calls or the h5ads.
 
-Cohort: a TSV with the columns input_id, modality ('gex' or 'atac') and cell_id, the cell's
-obs_names value in that sample's input h5ad of that modality. validate_inputs.py rejects, before
-any sample runs, an empty cohort, a repeated row, an unknown sample or modality, and a cell_id
-that is not in its input file. An export always needs a cohort: none never means every cell.
+Cohort (optional): a TSV with the columns input_id, modality ('gex' or 'atac') and cell_id, the
+cell's obs_names value in that sample's input h5ad of that modality. validate_inputs.py rejects,
+before any sample runs, an empty cohort, a repeated row, an unknown sample or modality, and a
+cell_id that is not in its input file.
 
 Output: one row per (input_id, modality, cell_id, level). `probabilities` lists a
 (label_id, probability) pair for every label that level's model scores, in the model's order and
-at its precision (float32), without truncation. Levels are separate models, so the vectors of
-two levels are not a joint distribution. A cohort cell that preprocessing removed (not a STARsolo
-cell call, under 3 counts, or no GEX/ATAC partner) has no rows; it is listed under its sample's
-`unscored` in the file metadata. The metadata key `scanvi_probabilities` holds JSON: the format
-and one record per sample (the h5ad's uns provenance plus the model archive's sha256, each level's
-mode, the run settings and the cohort accounting).
+at its precision (float32), without truncation, so a file of every cell holds cells x labels
+values per level. Levels are separate models, so the vectors of two levels are not a joint
+distribution. A cohort cell that preprocessing removed (not a STARsolo cell call, under 3 counts,
+or no GEX/ATAC partner) has no rows; it is listed under its sample's `unscored` in the file
+metadata. The metadata key `scanvi_probabilities` holds JSON: the format, the cohort's file name
+(null for every cell) and one record per sample (the h5ad's uns provenance plus the model
+archive's sha256, each level's mode, the run settings and the cell accounting).
 
-  python3 probability_export.py combine --cohort cohort.tsv --out annotation_probabilities.parquet \\
+  python3 probability_export.py combine [--cohort cohort.tsv] --out annotation_probabilities.parquet \\
       sample_1.parquet sample_2.parquet ...
 """
 import argparse
@@ -35,6 +36,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 FORMAT = "warp-scanvi-probabilities/1"
+CHUNK_VALUES = 1 << 24   # probabilities per written table: bounds memory at any number of labels
 METADATA_KEY = b"scanvi_probabilities"
 COHORT_COLUMNS = ["input_id", "modality", "cell_id"]
 SCHEMA = pa.schema([
@@ -104,66 +106,114 @@ def sample_cohort(path, input_id, atac_path=None):
     return cohort
 
 
-def level_table(input_id, level, cells, vectors):
-    """One level's rows. vectors: the model's probabilities, one row per scored cell, one column
-    per label it scores. cells: the cohort rows, indexed by the same names as vectors' rows."""
+def all_cells(input_id, gex, atac_activity=None, atac_path=None):
+    """Every cell preprocessing kept, as sample_cohort() rows. ATAC cells get back their input
+    file's names, which preprocess_query() replaced with their obs['gex_barcodes']."""
+    gex_names = gex.obs_names.astype(str).to_numpy()
+    cells = [pd.DataFrame({"modality": "gex", "cell_id": gex_names, "obs_name": gex_names})]
+    if atac_activity is not None:
+        names = atac_activity.obs_names.astype(str)
+        obs = read_obs(atac_path)
+        input_names = names
+        if "gex_barcodes" in obs:
+            input_names = pd.Series(obs.index.astype(str), index=obs["gex_barcodes"].astype(str)).reindex(names)
+        cells.append(pd.DataFrame({"modality": "atac", "cell_id": input_names.to_numpy(),
+                                   "obs_name": names.to_numpy()}))
+    return pd.concat(cells, ignore_index=True).assign(input_id=input_id)
+
+
+def level_tables(input_id, level, cells, vectors, chunk_values=CHUNK_VALUES):
+    """One level's rows, as tables of about chunk_values probabilities each. vectors: the model's
+    probabilities, one row per scored cell, one column per label it scores. cells: the
+    sample_cohort() or all_cells() rows, indexed by the same names as vectors' rows."""
     values = vectors.to_numpy()
     if values.dtype != np.float32:   # the schema keeps the model's precision; never round silently
         raise TypeError(f"level '{level}' probabilities are {values.dtype}, not float32")
     n, k = values.shape
-    pairs = pa.StructArray.from_arrays(
-        [pa.array(np.tile(vectors.columns.astype(str).to_numpy(), n), pa.string()), pa.array(values.ravel())],
-        fields=list(SCHEMA.field("probabilities").type.value_type))
+    labels = pa.array(vectors.columns.astype(str).to_numpy(), pa.string())
     rows = cells.loc[vectors.index]
-    return pa.Table.from_arrays([
-        pa.array([input_id] * n, pa.string()), pa.array(rows["modality"], pa.string()),
-        pa.array(rows["cell_id"], pa.string()), pa.array([level] * n, pa.string()),
-        pa.ListArray.from_arrays(pa.array(np.arange(0, n * k + 1, k), pa.int32()), pairs)], schema=SCHEMA)
+    step = max(1, chunk_values // k)
+    for start in range(0, n, step):
+        m = min(step, n - start)
+        pairs = pa.StructArray.from_arrays(
+            [labels.take(np.tile(np.arange(k, dtype=np.int32), m)), pa.array(values[start:start + m].ravel())],
+            fields=list(SCHEMA.field("probabilities").type.value_type))
+        yield pa.Table.from_arrays([
+            pa.array([input_id] * m, pa.string()), pa.array(rows["modality"].iloc[start:start + m], pa.string()),
+            pa.array(rows["cell_id"].iloc[start:start + m], pa.string()), pa.array([level] * m, pa.string()),
+            pa.ListArray.from_arrays(pa.array(np.arange(0, m * k + 1, k), pa.int32()), pairs)], schema=SCHEMA)
 
 
-def _write(table, records, path):
-    metadata = {METADATA_KEY: json.dumps({"format": FORMAT, "samples": records})}
-    pq.write_table(table.replace_schema_metadata(metadata), path)
+def _writer(path, cohort, records):
+    metadata = {METADATA_KEY: json.dumps({"format": FORMAT, "cohort": cohort, "samples": records})}
+    return pq.ParquetWriter(path, SCHEMA.with_metadata(metadata))
 
 
 def write_sample(path, tables, record):
-    """Write one sample's level tables, with its record in the metadata."""
-    _write(pa.concat_tables(tables) if tables else SCHEMA.empty_table(), [record], path)
+    """Write one sample's tables (level_tables() of each level), with its record in the metadata."""
+    with _writer(path, None, [record]) as writer:
+        for table in tables:
+            writer.write_table(table)
 
 
-def combine(fragments, cohort_path, out):
-    """Concatenate the samples' files into out, after checking that every level of every sample
-    has exactly its scored cohort cells, once each."""
-    tables = [pq.read_table(f) for f in fragments]
-    records = [r for t in tables for r in json.loads(t.schema.metadata[METADATA_KEY])["samples"]]
-    table = pa.concat_tables([t.replace_schema_metadata(None) for t in tables])
-    levels = {r["scanvi_input_id"]: r["scanvi_levels"] for r in records}
-    unscored = {(r["scanvi_input_id"], m, c) for r in records for m, c in r["unscored"]}
-    cohort = read_cohort(cohort_path)
-    missing = sorted(set(cohort["input_id"]) - set(levels))
-    expected = {(*cell, level) for cell in map(tuple, cohort.to_numpy())
-                if cell not in unscored for level in levels.get(cell[0], [])}
-    got = list(zip(*(table.column(c).to_pylist() for c in COHORT_COLUMNS + ["level"])))
-    problems = [f"no output for sample(s) {missing}"] if missing else []
-    if len(got) != len(set(got)):
-        problems.append(f"{len(got) - len(set(got))} repeated (input_id, modality, cell_id, level) row(s)")
-    if set(got) != expected:
-        problems.append(f"{len(expected - set(got))} expected row(s) missing, e.g. {sorted(expected - set(got))[:3]}; "
-                        f"{len(set(got) - expected)} unexpected, e.g. {sorted(set(got) - expected)[:3]}")
+def sample_problems(path, record, cohort=None):
+    """What is wrong with one sample's file: a level whose cells differ from the others' (or,
+    with the cohort, from the sample's cohort cells that preprocessing kept), or a repeated row."""
+    keys = pq.read_table(path, columns=["modality", "cell_id", "level"]).to_pandas()
+    input_id = record["scanvi_input_id"]
+    problems = []
+    if cohort is None:
+        cells = set(zip(keys["modality"], keys["cell_id"]))   # each cell must be in every level
+        if len(cells) != record["requested"]:
+            problems.append(f"{input_id}: {len(cells)} cells have rows, of {record['requested']} labelled")
+    else:
+        unscored = set(map(tuple, record["unscored"]))
+        rows = cohort[cohort["input_id"] == input_id]
+        cells = set(zip(rows["modality"], rows["cell_id"])) - unscored
+    extra = sorted(set(keys["level"]) - set(record["scanvi_levels"]))
+    if extra:
+        problems.append(f"{input_id}: rows of level(s) {extra} it was not labelled at")
+    for level in record["scanvi_levels"]:
+        at = keys[keys["level"] == level]
+        got = set(zip(at["modality"], at["cell_id"]))
+        if len(at) != len(got):
+            problems.append(f"{input_id}, level '{level}': {len(at) - len(got)} repeated cell(s)")
+        if got != cells:
+            problems.append(f"{input_id}, level '{level}': {len(cells - got)} cell(s) missing, e.g. "
+                            f"{sorted(cells - got)[:3]}; {len(got - cells)} unexpected, e.g. {sorted(got - cells)[:3]}")
+    return problems
+
+
+def combine(fragments, out, cohort_path=None):
+    """Join the samples' files (write_sample()) into out, one after another, after checking each
+    with sample_problems() and, with a cohort, that every cohort sample has a file."""
+    records = [json.loads(pq.read_schema(f).metadata[METADATA_KEY])["samples"][0] for f in fragments]
+    cohort = read_cohort(cohort_path) if cohort_path else None
+    problems = []
+    if cohort is not None:
+        missing = sorted(set(cohort["input_id"]) - {r["scanvi_input_id"] for r in records})
+        problems += [f"no output for cohort sample(s) {missing}"] if missing else []
+    for f, record in zip(fragments, records):
+        problems += sample_problems(f, record, cohort)
     if problems:
-        raise SystemExit("ERROR: the annotation probabilities do not match the cohort: " + "; ".join(problems))
-    _write(table, records, out)
-    print(f"Wrote {table.num_rows} rows ({len(cohort) - len(unscored)} of {len(cohort)} cohort cells "
-          f"scored, {len(records)} sample(s)) to {out}", flush=True)
+        raise SystemExit("ERROR: the annotation probabilities are incomplete: " + "; ".join(problems))
+    rows = 0
+    with _writer(out, os.path.basename(cohort_path) if cohort_path else None, records) as writer:
+        for f in fragments:
+            for batch in pq.ParquetFile(f).iter_batches():
+                writer.write_table(pa.Table.from_batches([batch], schema=SCHEMA))
+                rows += batch.num_rows
+    scope = f"cohort {os.path.basename(cohort_path)}" if cohort_path else "every cell"
+    print(f"Wrote {rows} rows ({scope}, {len(records)} sample(s)) to {out}", flush=True)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
-    c = sub.add_parser("combine", help="Combine the samples' files into one, checked against the cohort.")
-    c.add_argument("--cohort", required=True, help="The cohort TSV the samples were exported with.")
+    c = sub.add_parser("combine", help="Join the samples' files into one, after checking each.")
+    c.add_argument("--cohort", default=None, help="The cohort TSV the samples were exported with, if any.")
     c.add_argument("--out", required=True, help="Parquet file to write.")
     c.add_argument("fragments", nargs="+", help="Each sample's Parquet file, in sample order.")
     a = p.parse_args()
-    combine(a.fragments, a.cohort, a.out)
+    combine(a.fragments, a.out, a.cohort)
     sys.exit(0)
